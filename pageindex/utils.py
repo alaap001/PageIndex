@@ -1,6 +1,7 @@
 import litellm
 import logging
 import os
+import random
 import textwrap
 from datetime import datetime
 import time
@@ -17,11 +18,51 @@ import yaml
 from pathlib import Path
 from types import SimpleNamespace as config
 
+# Bound concurrent LLM calls so the gather fan-outs don't flood rate-limited endpoints (429).
+# Re-exported so `from .utils import *` (page_index.py) and embedders can configure it.
+from .concurrency import concurrency_guard, get_max_concurrent, set_max_concurrent  # noqa: F401
+
 # Backward compatibility: support CHATGPT_API_KEY as alias for OPENAI_API_KEY
 if not os.getenv("OPENAI_API_KEY") and os.getenv("CHATGPT_API_KEY"):
     os.environ["OPENAI_API_KEY"] = os.getenv("CHATGPT_API_KEY")
 
 litellm.drop_params = True
+
+# --- retry policy ---------------------------------------------------------------------------
+# Replaces the old fixed 1s/no-jitter retry: a flat sleep made every concurrent call fail AND
+# retry together at the same instant, re-clashing under the rate limit and exhausting retries
+# in a burst. Exponential backoff + full jitter decorrelates concurrent retries; Retry-After is
+# honored when the provider supplies it. Attempts are HARD-CAPPED (no unbounded retry).
+_MAX_RETRIES: int = 6
+_BACKOFF_BASE: float = 2.0     # seconds
+_BACKOFF_CAP: float = 60.0     # seconds
+
+
+def set_retry_policy(max_retries=None, base=None, cap=None) -> None:
+    """Tune the LLM-call retry backoff (called by embedders before indexing/retrieval)."""
+    global _MAX_RETRIES, _BACKOFF_BASE, _BACKOFF_CAP
+    if max_retries is not None and int(max_retries) > 0:
+        _MAX_RETRIES = int(max_retries)
+    if base is not None and float(base) > 0:
+        _BACKOFF_BASE = float(base)
+    if cap is not None and float(cap) > 0:
+        _BACKOFF_CAP = float(cap)
+
+
+def _retry_after_seconds(exc) -> float:
+    """Best-effort Retry-After (seconds) from a litellm/provider exception; 0 if unknown."""
+    for attr in ("retry_after", "retry_delay"):
+        v = getattr(exc, attr, None)
+        if isinstance(v, (int, float)) and v > 0:
+            return float(v)
+    return 0.0
+
+
+def _backoff_delay(attempt: int, exc=None) -> float:
+    """Exponential backoff with full jitter, never below the provider's Retry-After."""
+    exp = min(_BACKOFF_CAP, _BACKOFF_BASE * (2 ** attempt))
+    jittered = random.uniform(0, exp)
+    return max(_retry_after_seconds(exc) if exc is not None else 0.0, jittered)
 
 def count_tokens(text, model=None):
     if not text:
@@ -32,9 +73,8 @@ def count_tokens(text, model=None):
 def llm_completion(model, prompt, chat_history=None, return_finish_reason=False):
     if model:
         model = model.removeprefix("litellm/")
-    max_retries = 10
     messages = list(chat_history) + [{"role": "user", "content": prompt}] if chat_history else [{"role": "user", "content": prompt}]
-    for i in range(max_retries):
+    for i in range(_MAX_RETRIES):
         try:
             response = litellm.completion(
                 model=model,
@@ -47,10 +87,9 @@ def llm_completion(model, prompt, chat_history=None, return_finish_reason=False)
                 return content, finish_reason
             return content
         except Exception as e:
-            print('************* Retrying *************')
             logging.error(f"Error: {e}")
-            if i < max_retries - 1:
-                time.sleep(1)
+            if i < _MAX_RETRIES - 1:
+                time.sleep(_backoff_delay(i, e))
             else:
                 logging.error('Max retries reached for prompt: ' + prompt)
                 if return_finish_reason:
@@ -62,21 +101,21 @@ def llm_completion(model, prompt, chat_history=None, return_finish_reason=False)
 async def llm_acompletion(model, prompt):
     if model:
         model = model.removeprefix("litellm/")
-    max_retries = 10
     messages = [{"role": "user", "content": prompt}]
-    for i in range(max_retries):
+    for i in range(_MAX_RETRIES):
         try:
-            response = await litellm.acompletion(
-                model=model,
-                messages=messages,
-                temperature=0,
-            )
+            # Hold a concurrency slot only for the in-flight call; released during backoff.
+            async with concurrency_guard():
+                response = await litellm.acompletion(
+                    model=model,
+                    messages=messages,
+                    temperature=0,
+                )
             return response.choices[0].message.content
         except Exception as e:
-            print('************* Retrying *************')
             logging.error(f"Error: {e}")
-            if i < max_retries - 1:
-                await asyncio.sleep(1)
+            if i < _MAX_RETRIES - 1:
+                await asyncio.sleep(_backoff_delay(i, e))
             else:
                 logging.error('Max retries reached for prompt: ' + prompt)
                 return ""
